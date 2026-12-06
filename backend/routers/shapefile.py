@@ -166,6 +166,12 @@ async def upload_shapefile(
             # Make column names lowercase to play nicely with postgres
             gdf.columns = [c.lower() for c in gdf.columns]
 
+            # Normalize the geometry column name to "geom": the tile server
+            # (NandiGoServer) queries a hardcoded geom column for every
+            # allowlisted table, and gpd.read_file names it "geometry".
+            if gdf.geometry.name != "geom":
+                gdf = gdf.rename_geometry("geom")
+
             # Ensure PostGIS extension exists — create it if the user has superuser/rds_superuser rights
             with pg_engine.connect() as conn:
                 try:
@@ -185,10 +191,11 @@ async def upload_shapefile(
                             )
                         )
 
-                # Ensure the target schema exists.
-                # Schema name is validated as a safe identifier before embedding in SQL.
-                if not re.match(r'^[A-Za-z_][A-Za-z0-9_$]*$', target_schema):
-                    raise HTTPException(status_code=400, detail=f"Invalid schema name: '{target_schema}'")
+                # Ensure the target schema and table names are valid identifiers
+                # before they are embedded in SQL.
+                for identifier in (target_schema, table):
+                    if not re.match(r'^[A-Za-z_][A-Za-z0-9_$]*$', identifier):
+                        raise HTTPException(status_code=400, detail=f"Invalid identifier: '{identifier}'")
                 conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{target_schema}"'))
                 conn.commit()
             
@@ -236,7 +243,20 @@ async def upload_shapefile(
                 if_exists=if_exists,
                 index=False
             )
-            
+
+            # Post-import housekeeping, mirroring the working todb.py script:
+            # a GiST index on the geometry column plus ANALYZE so the tile
+            # server's bbox queries are answered by the index instead of a
+            # sequential scan.
+            final_geom_col = gdf.geometry.name or "geom"
+            with pg_engine.connect() as conn:
+                conn.execute(text(
+                    f'CREATE INDEX IF NOT EXISTS "{table}_geom_idx" '
+                    f'ON "{target_schema}"."{table}" USING GIST ("{final_geom_col}")'
+                ))
+                conn.execute(text(f'ANALYZE "{target_schema}"."{table}"'))
+                conn.commit()
+
             return {
                 "success": True, 
                 "message": f"Successfully imported {len(gdf)} rows into {target_schema}.{table}"
